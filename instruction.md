@@ -107,9 +107,15 @@ When adding new hardware integrations, Android system listeners, or updating the
 ```
 apk/
 ├── AndroidManifest.xml        ← Permissions, services, broadcast receivers, and app identity
-├── build_all.sh               ← 3-stage automated build pipeline (Termux + proot)
+├── build_all.sh               ← 3-stage on-device build pipeline (native Termux, no proot)
 ├── build.sh                   ← Stage 1: javac + script-api.jar + dx.jar
-├── assemble.sh                ← Stage 2: aapt resource packaging inside proot
+├── assemble.sh                ← Stage 2: native aapt packaging against framework-res.apk
+├── buildtools/                ← ARM64 (aarch64) Android 16 build inputs kept in-repo
+│   ├── aapt                   ← Termux-native aapt (16.0.0_r4) + lib/ runtime libs
+│   ├── android.jar            ← Android SDK class stubs (~/usq/android.jar copy)
+│   ├── dx.jar                 ← Dalvik dexer (must stay chmod 444 on Android 16)
+│   ├── framework-res.apk      ← Framework resource table from the device
+│   └── apksigner.jar          ← APK signer (v0.9, runs with Termux openjdk-17)
 └── src/
     ├── com/usq/shell/
     │   ├── StartActivity.java ← Management UI: permission cards, active scripts, config schema editor, log viewer
@@ -137,21 +143,39 @@ To expose a new Android system capability to dynamic scripts:
 
 ---
 
-## 3. Building & Installing the Host APK
+## 3. Building & Installing the Host APK (Android 16 / LineageOS 23.2)
 
-### Method A: Build from Source on Device (Termux + Proot)
-Puppeteer has an on-device build system that runs without a PC:
+### Method A: Build from Source on Device (Termux, no proot)
+On Android 16 the APK builds fully on-device with native Termux tools; **proot/Ubuntu rootfs is neither required nor installed**. All toolchain inputs are vendored in [`apk/buildtools/`](file:///home/pk/Apps/Puppeteer/apk/buildtools/):
+- **`aapt` + `lib/`** — Termux-native ARM64 `aapt` 16.0.0_r4 with bionic runtime libs (`libc++_shared`, `libfmt`, `libzopfli`, `libpng16`, `libexpat`, `libz`); `assemble.sh` invokes it with `LD_LIBRARY_PATH=buildtools/lib`.
+- **`android.jar`** — Android SDK stubs (copy of `~/usq/android.jar`, 171 MB).
+- **`dx.jar`** — Dalvik dexer (1.4 MB); **must be read-only (`chmod 444`)**.
+- **`framework-res.apk`** — device framework resources (copied from `/system/framework/framework-res.apk`, 37 MB).
+- **`apksigner.jar`** — `apksigner` 0.9 (Termux package 37.0.0); runs on existing `openjdk-17` via `java -jar`, so `openjdk-21` is not needed.
+- **`apk/buildtools/` is local-only** (git-ignored, ~214 MB, mostly `android.jar`); copy it separately when syncing checkouts (it is already present in `/home/pk/Apps/Puppeteer/apk/buildtools/` and `~/Puppeteer/apk/buildtools/` on the phone).
+
+**Prerequisites on phone**
+- Termux packages: `openjdk-17` (`javac`, `java`, `jar`), `bash`; `openjdk-21` is **not** required.
+- Signing keystore outside git: `~/puppeteer.keystore` or legacy `~/uq-shell.keystore` (alias `usq`, password `usqkey`). Never copy the keystore into the repo.
+- If `buildtools/` is ever absent: `pkg install aapt apksigner` (then `java -jar` is replaced by system `apksigner`); `build.sh` also falls back to `~/usq/android.jar`, `~/dxx/.../dx.jar`, `$PREFIX/share/dex/dx.jar`, `~/.uq/dx.jar`.
+
+**Build and install**
 ```bash
-cd ~/Apps/Puppeteer/apk
+# On the phone (Termux):
+cd ~/Puppeteer/apk          # local checkout: /home/pk/Apps/Puppeteer/apk
 bash build_all.sh
+# Output on phone:
+#   ~/Puppeteer/apk/Puppeteer.apk
+#   /storage/emulated/0/Download/Puppeteer.apk
+
+# From the PC over adb (pull the phone build, then install):
+adb pull /storage/emulated/0/Download/Puppeteer.apk /tmp/Puppeteer.apk
+adb install -r /tmp/Puppeteer.apk
 ```
-* **Stage 1 (`build.sh`)**: Runs `javac` (targeting Java 8) and `dx` in Termux, creating `classes.dex` and `script-api.jar`.
-* **Stage 2 (`assemble.sh`)**: Uses `proot` (Ubuntu 22.04 environment) with `aapt` to package the APK against the device's native `framework-res.apk`.
-* **Stage 3 (`apksigner`)**: Signs the APK with `~/puppeteer.keystore` (falls back to legacy `~/uq-shell.keystore`) and outputs `Puppeteer.apk` to `/storage/emulated/0/Download/`.
-* Install the resulting APK:
-  ```bash
-  adb install -r /storage/emulated/0/Download/Puppeteer.apk
-  ```
+- **Stage 1 (`build.sh`)**: `javac -source 8 -target 8` against `buildtools/android.jar`, builds `script-api.jar` + docs, then runs `dx` via `dalvikvm -Xmx256m -cp buildtools/dx.jar`. It auto-runs `chmod 444` on a writable `dx.jar` because **Android 16 ART aborts** with `SecurityException: Writable dex file '...dx.jar' is not allowed` (previously observed as `DX FAILED` / exit 134). Any `.dex`/jar loaded by ART must stay non-writable.
+- **Stage 2 (`assemble.sh`)**: copies `framework-res.apk` into `build/framework-res.apk`, runs native `aapt package -f -M AndroidManifest.xml -I build/framework-res.apk -F build/base.apk`, then `aapt add` for `classes.dex` and `assets/**`.
+- **Stage 3 (`build_all.sh`)**: updates `~/.uq/api.jar` from `build/apkroot/assets/script-api.jar`, signs `build/base.apk` with `buildtools/apksigner.jar` → `apk/Puppeteer.apk`, copies to `/storage/emulated/0/Download/Puppeteer.apk`, and runs `apksigner verify --verbose`. Tested on LineageOS 23.2/Android 16: 97 KB APK, **v2=true, v3=true** (v1=false).
+- **Android 16 caveats**: keep `minSdkVersion 26` / `targetSdkVersion 28` unless deliberately migrating FGS types, storage, and notification permissions; use the **same keystore** so `adb install -r` upgrades in place (changing keys requires uninstall, losing app data/scripts and requiring permissions regrant). Built APKs are inside the repo (`apk/Puppeteer.apk`, `apk/build/`); no `ubuntu22-fs`, `start-ubuntu22.sh`, `.build-uq`, or external proot staging is used.
 
 ### Method B: Install Pre-Built Binary via ADB
 A signed production APK is pre-compiled and maintained in [`release/Puppeteer-v0.7.0.apk`](file:///home/pk/Apps/Puppeteer/release/Puppeteer-v0.7.0.apk).
@@ -178,7 +202,43 @@ A signed production APK is pre-compiled and maintained in [`release/Puppeteer-v0
 
 ---
 
-## 4. Git & Sync Workflow
+## 4. Root Access on Android 16 (KernelSU-Next + SUSFS)
+
+### Platform and Manager setup
+- Device: Redmi Note 10 Pro (`sweetin`), LineageOS 23.2 (Android 16), DVSTRG kernel v23.2 (`4.14.357-openela-dvstrg-kns-g7a173ea96171`) with built-in **KernelSU-Next v3.2.0 (legacy/manual-hook build, `CONFIG_KSU_SUSFS`)**.
+- Manager: `com.rifsxd.ksunext` v3.2.0 (33129); launch with `adb shell am start -n com.rifsxd.ksunext/.ui.MainActivity`.
+- **There is no automatic `su` prompt dialog in v3.2.0**: grant manually in Manager → **Superuser** tab → tap target app (`com.usq.shell`, UID `10162`) → toggle **Superuser** on. (On the 1080×2400 UI the switch is near bounds `[893,496][1036,628]`.) Granting writes kernel logs:
+  - `KernelSU: set root profile, key: com.usq.shell, uid: 10162, gid: 0, context: u:r:ksu:s0`
+  - `KernelSU: save allow list, name: com.usq.shell uid :10162, allow: 1`
+- Revocation is the same toggle off; it records `allow: 0` for that package while keeping other allowlisted packages untouched.
+
+### SUSFS process caveat (why root can appear broken)
+The kernel's `fs/exec.c`, `fs/stat.c`, and `fs/open.c` sucompat hooks (`ksu_handle_execveat_sucompat`, `ksu_handle_stat`, `ksu_handle_faccessat`) are guarded by `CONFIG_KSU_SUSFS` and **skip when `susfs_is_current_proc_umounted()` is true**. A process started before its root grant stays marked umounted, so `/system/bin/su` calls fail (`EACCES`/`ENOENT` or "inaccessible or not found") even though the allowlist says `allow: 1`.
+
+**Fix:** after granting (or revoking) root for an app, **force-stop and relaunch that app's process** so SUSFS picks up the new profile:
+```bash
+adb shell 'am force-stop com.usq.shell; sleep 1; am start -n com.usq.shell/.StartActivity'
+```
+- For Termux, kill all Termux processes/sessions and reopen (or reboot) after toggling.
+- On the relaunched process, invoking `su` works; kernel log confirms `KernelSU: do_execveat_common su found`.
+
+### Verified root results from a dynamic script
+```java
+Process p = new ProcessBuilder("/system/bin/su", "-c", "id; uname -r")
+        .redirectErrorStream(true).start();
+```
+Observed from `com.usq.shell` after force-stop/relaunch:
+- `uid=0(root) gid=0(root) groups=0(root) context=u:r:ksu:s0`
+- `uname -r`: `4.14.357-openela-dvstrg-kns-g7a173ea96171`
+- `/data/adb/ksu/bin` contains `bootctl`, `busybox`, `ksud`, `magiskboot`, `resetprop`.
+- Note: `ksud debug mark` is not implemented for the manual-hook build (`this supercalls is not implemented for manual hook`); do not use it for testing/diagnosis.
+
+### Security warning
+`HttpControl` on `127.0.0.1:7823` has **no authentication**. Once `com.usq.shell` is allowlisted for root, any app on the device with INTERNET permission can `POST /load` arbitrary dex code and gain root execution via Puppeteer. Keep the KernelSU-Next allowlist minimal, revoke temporary debug grants (e.g. Termux) immediately, and never expose port 7823 beyond loopback.
+
+---
+
+## 5. Git & Sync Workflow
 
 The repository is hosted at `git@github.com:pkay-1337/Puppeteer.git`.
 
@@ -204,7 +264,7 @@ The repository is hosted at `git@github.com:pkay-1337/Puppeteer.git`.
 
 ---
 
-## 5. Control CLI (`puppet`) Reference
+## 6. Control CLI (`puppet`) Reference
 
 The `puppet` CLI script ([`tools/puppet`](file:///home/pk/Apps/Puppeteer/tools/puppet)) is installed into Termux's `$PREFIX/bin/puppet`.
 

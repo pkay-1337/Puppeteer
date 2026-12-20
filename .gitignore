@@ -1,5 +1,6 @@
 # Build output and intermediate bytecode
 apk/build/
+apk/buildtools/
 *.idsig
 *.class
 
